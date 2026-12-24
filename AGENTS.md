@@ -87,7 +87,8 @@ single-key dict:
 {"error": <parsed_json>}          # 4xx/5xx with JSON body
 ```
 
-Callers (`price_lookup`, `location_search`, etc.) check
+All public query methods (`price_lookup`, `price_lookup_service`,
+`location_search`, `ev_stations_*`) check
 `"error" in response` and raise `LibraryError(message)` (or
 `CloudflareBlocked(message)` for the `"Missing Token"` case, once
 #258 lands). Callers check `"errors" in response` for GraphQL-level
