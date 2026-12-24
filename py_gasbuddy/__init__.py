@@ -24,6 +24,8 @@ from .consts import (
     GB_HOME_URL,
     LOCATION_QUERY,
     LOCATION_QUERY_PRICES,
+    SOLVER_COOKIES,
+    SOLVER_USER_AGENT,
     TOKEN,
 )
 from .exceptions import (
@@ -99,6 +101,33 @@ def _raise_library_error(message: Any) -> None:
     raise LibraryError(message)
 
 
+def _solver_clearance(cookies: Any, user_agent: Any) -> tuple[dict[str, str], str]:
+    """Return the usable (cookies, user agent) pair from a solver or the cache.
+
+    Accepts FlareSolverr's cookie list (``[{"name": ..., "value": ...}]``)
+    and the name→value mapping the cache stores. Returns an empty pair
+    unless both halves are present, since one is useless without the other.
+    """
+    if isinstance(cookies, dict):
+        pairs = list(cookies.items())
+    elif isinstance(cookies, list):
+        pairs = [
+            (cookie.get("name"), cookie.get("value"))
+            for cookie in cookies
+            if isinstance(cookie, dict)
+        ]
+    else:
+        pairs = []
+    parsed = {
+        name: value
+        for name, value in pairs
+        if isinstance(name, str) and name and isinstance(value, str)
+    }
+    if not parsed or not isinstance(user_agent, str) or not user_agent:
+        return {}, ""
+    return parsed, user_agent
+
+
 class GasBuddy:
     """Represent GasBuddy GraphQL calls."""
 
@@ -129,6 +158,11 @@ class GasBuddy:
         self._id = station_id
         self._solver = solver_url
         self._tag = ""
+        # Cloudflare clearance from the solver's browser. Cloudflare ties
+        # cf_clearance to the User-Agent that solved the challenge, so the
+        # two are only ever sent (and invalidated) together.
+        self._solver_cookies: dict[str, str] = {}
+        self._solver_user_agent = ""
         self._cf_last: bool | None = None
         self._cache_file = cache_file
         self._cache_manager: GasBuddyCache | None = None
@@ -178,6 +212,11 @@ class GasBuddy:
             return {"error": ERROR_MISSING_TOKEN}
 
         headers["gbcsrf"] = self._tag
+        if self._solver_cookies and self._solver_user_agent:
+            headers["User-Agent"] = self._solver_user_agent
+            headers["Cookie"] = "; ".join(
+                f"{name}={value}" for name, value in self._solver_cookies.items()
+            )
 
         async with self._get_session() as session:
             json_query: str = json.dumps(query)
@@ -229,6 +268,8 @@ class GasBuddy:
         if response.status in (401, 403):
             self._cf_last = False
             self._tag = ""
+            self._solver_cookies = {}
+            self._solver_user_agent = ""
             if self._cache_manager is not None:
                 await self._cache_manager.clear_cache()
             _LOGGER.warning(
@@ -321,6 +362,12 @@ class GasBuddy:
             fuel: Filter by fuel type integer ID. See FUEL_FILTER_IDS in consts.py
                 (e.g. 1=Regular, 2=Midgrade, 3=Premium, 4=Diesel, 5=E85, 12=UNL88).
             cursor: Opaque pagination token from a previous call's ``next_cursor``.
+
+        Raises:
+            MissingSearchData: Neither coordinates nor a ZIP code were given.
+            LibraryError: The request failed (``CloudflareBlocked`` when the
+                CSRF token could not be fetched).
+            APIError: GasBuddy's GraphQL returned an ``errors`` field.
         """
         variables: dict[str, Any] = {}
         if lat is not None and lon is not None:
@@ -351,13 +398,13 @@ class GasBuddy:
                 "An error occurred attempting to retrieve the data: %s",
                 response["error"],
             )
-            return cast(LocationSearchResult, {"results": [], "next_cursor": None})
+            _raise_library_error(response["error"])
         if "errors" in response:
             _LOGGER.error(
                 "location_search: GraphQL errors returned: %s",
                 response["errors"],
             )
-            return cast(LocationSearchResult, {"results": [], "next_cursor": None})
+            raise APIError
         return parse_location_results(response)
 
     async def price_lookup(self) -> StationPrice:
@@ -690,6 +737,10 @@ class GasBuddy:
             cache_data = await self._cache_manager.read_cache()
             if isinstance(cache_data, dict) and TOKEN in cache_data:
                 self._tag = cache_data[TOKEN]
+                self._solver_cookies, self._solver_user_agent = _solver_clearance(
+                    cache_data.get(SOLVER_COOKIES),
+                    cache_data.get(SOLVER_USER_AGENT),
+                )
             else:
                 # Cache existed but didn't contain a usable token (corrupt
                 # file, partial write, schema drift). Force a refresh so we
@@ -752,14 +803,25 @@ class GasBuddy:
                         # empty/stale token (which would 403).
                         raise CSRFTokenMissing
 
+                    cookies: dict[str, str] = {}
+                    user_agent = ""
                     if self._solver:
-                        message = json.loads(message)["solution"]["response"]
+                        solution = json.loads(message)["solution"]
+                        message = solution["response"]
+                        cookies, user_agent = _solver_clearance(
+                            solution.get("cookies"), solution.get("userAgent")
+                        )
 
                     found = CSRF_PATTERN.search(message)
                     if found is not None:
-                        data: dict[str, str] = {}
+                        data: dict[str, Any] = {}
                         self._tag = found.group(2)
                         data[TOKEN] = self._tag
+                        self._solver_cookies = cookies
+                        self._solver_user_agent = user_agent
+                        if cookies:
+                            data[SOLVER_COOKIES] = cookies
+                            data[SOLVER_USER_AGENT] = user_agent
                         encoded = json.dumps(data).encode("utf-8")
                         _LOGGER.debug("CSRF token found: %s", redact_data(self._tag))
                         if self._cache_manager is not None:
@@ -774,6 +836,10 @@ class GasBuddy:
 
             except (TimeoutError, ServerTimeoutError):
                 _LOGGER.error("%s: %s", CSRF_TIMEOUT, url)
+                # No token was fetched. Raise so the caller skips the POST
+                # instead of sending an empty/stale token (a guaranteed 403).
+                self._cf_last = False
+                raise CSRFTokenMissing from None
 
     async def clear_cache(self) -> None:
         """Clear cache file."""

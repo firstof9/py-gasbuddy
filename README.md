@@ -70,7 +70,9 @@ GasBuddy's homepage is protected by Cloudflare. The library extracts a CSRF toke
 gb = GasBuddy(station_id=205033, solver_url="http://localhost:8191/v1")
 ```
 
-Tokens are cached on disk to avoid redundant solver calls across restarts.
+Cloudflare also challenges the GraphQL endpoint itself, so the library reuses the cookies and User-Agent returned by the solver on its GraphQL requests.
+
+The token, and the solver's cookies and User-Agent when a solver is used, are cached on disk to avoid redundant solver calls across restarts. Treat the cache file as a credential.
 
 ---
 
@@ -253,6 +255,7 @@ class TrendData(TypedDict):
 |---|---|
 | `MissingSearchData` | `location_search` or `price_lookup_service` called without coordinates or ZIP |
 | `LibraryError` | Network or parse error; check logs for details |
+| `CloudflareBlocked` | Subclass of `LibraryError`: the CSRF token could not be fetched (Cloudflare challenge, solver failure or timeout) |
 | `APIError` | GasBuddy's GraphQL returned an errors field |
 
 ```python

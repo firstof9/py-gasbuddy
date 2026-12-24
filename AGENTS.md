@@ -53,11 +53,20 @@ is extracted from a `window.gbcsrf = "..."` JS snippet on
    to bypass.
 2. **Tokens are cached on disk** so we don't refetch on every call.
    `GasBuddyCache` persists `{"token": "..."}` JSON to a path chosen
-   by the caller (or `~/.cache/py_gasbuddy/token` by default).
-3. **`_get_headers` is the entry point** for the CSRF dance. It reads
+   by the caller (or `~/.cache/py_gasbuddy/token` by default). When the
+   token came through a solver, the same file also holds `"cookies"`
+   (name → value) and `"user_agent"` — see the next point.
+3. **Cloudflare challenges the GraphQL POST too, not just GET /home.**
+   A CSRF token alone gets a 403 there. So when a solver is used, the
+   cookies and `userAgent` from its `solution` are kept
+   (`_solver_cookies` / `_solver_user_agent`) and sent as the `Cookie`
+   and `User-Agent` headers of the POST. They are only valid as a pair,
+   and a 401/403 drops them together with the token.
+4. **`_get_headers` is the entry point** for the CSRF dance. It reads
    the cache, falls back to fetching if `_cf_last` says the cached
    token is stale, and raises `CSRFTokenMissing` when the fetch
-   returns HTML without a token.
+   returns a non-200, times out, or returns HTML without a token. The
+   GraphQL POST is skipped in all three cases.
 
 ### `_cf_last` is the auth sentinel
 
@@ -87,7 +96,8 @@ single-key dict:
 {"error": <parsed_json>}          # 4xx/5xx with JSON body
 ```
 
-Callers (`price_lookup`, `location_search`, etc.) check
+All public query methods (`price_lookup`, `price_lookup_service`,
+`location_search`, `ev_stations_*`) check
 `"error" in response` and raise `LibraryError(message)` (or
 `CloudflareBlocked(message)` for the `"Missing Token"` case, once
 #258 lands). Callers check `"errors" in response` for GraphQL-level
