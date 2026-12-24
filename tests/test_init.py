@@ -2,6 +2,7 @@
 
 import json
 import logging
+from unittest.mock import AsyncMock, patch
 
 import aiofiles
 import aiofiles.os
@@ -278,13 +279,20 @@ async def test_header_errors(mock_aioclient, caplog):
         status=404,
         exception=ServerTimeoutError,
     )
+    # A timeout on the CSRF fetch must not fall through to a POST with an
+    # empty token: no GraphQL request is made and the caller sees
+    # CloudflareBlocked.
+    posts_before = len(mock_aioclient.requests[("POST", URL(TEST_URL))])
     with caplog.at_level(logging.DEBUG):
         manager = py_gasbuddy.GasBuddy(station_id=205033)
-        await manager.price_lookup()
+        with pytest.raises(py_gasbuddy.CloudflareBlocked):
+            await manager.price_lookup()
     assert (
         "Timeout while getting CSRF tokens: https://www.gasbuddy.com/home"
         in caplog.text
     )
+    assert manager._cf_last is False
+    assert len(mock_aioclient.requests[("POST", URL(TEST_URL))]) == posts_before
     mock_aioclient.get(
         GB_URL,
         status=200,
@@ -401,6 +409,93 @@ async def test_solver(mock_aioclient, caplog):
 
     assert data["results"][0]["station_id"] == "187725"
     assert "CSRF token found" in caplog.text
+    await manager.clear_cache()
+
+
+async def test_solver_clearance_forwarded(mock_aioclient, tmp_path):
+    """Solver cookies + User-Agent ride along on the GraphQL POST and are cached."""
+    solution = json.loads(load_fixture("solver_response.json"))["solution"]
+    expected_cookies = {c["name"]: c["value"] for c in solution["cookies"]}
+    expected_cookie_header = "; ".join(f"{k}={v}" for k, v in expected_cookies.items())
+    cache_file = str(tmp_path / "test_cache")
+
+    mock_aioclient.post(
+        SOLVER_URL,
+        status=200,
+        body=load_fixture("solver_response.json"),
+    )
+    mock_aioclient.post(
+        TEST_URL,
+        status=200,
+        body=load_fixture("location.json"),
+        repeat=True,
+    )
+    manager = py_gasbuddy.GasBuddy(solver_url=SOLVER_URL, cache_file=cache_file)
+    data = await manager.location_search(zipcode=12345)
+    assert data["results"][0]["station_id"] == "187725"
+
+    posts = mock_aioclient.requests[("POST", URL(TEST_URL))]
+    assert posts[0].kwargs["headers"]["User-Agent"] == solution["userAgent"]
+    assert posts[0].kwargs["headers"]["Cookie"] == expected_cookie_header
+
+    async with aiofiles.open(cache_file) as file:
+        cached = json.loads(await file.read())
+    assert cached["cookies"] == expected_cookies
+    assert cached["user_agent"] == solution["userAgent"]
+
+    # A fresh instance reuses the cached clearance without calling the solver
+    # (the single solver mock above is already consumed).
+    second = py_gasbuddy.GasBuddy(solver_url=SOLVER_URL, cache_file=cache_file)
+    await second.location_search(zipcode=12345)
+    assert posts[1].kwargs["headers"]["User-Agent"] == solution["userAgent"]
+    assert posts[1].kwargs["headers"]["Cookie"] == expected_cookie_header
+    assert len(mock_aioclient.requests[("POST", URL(SOLVER_URL))]) == 1
+    await manager.clear_cache()
+
+
+async def test_solver_clearance_dropped_on_403(mock_aioclient, tmp_path):
+    """A 403 invalidates the solver clearance together with the token."""
+    cache_file = str(tmp_path / "test_cache")
+    mock_aioclient.post(
+        SOLVER_URL,
+        status=200,
+        body=load_fixture("solver_response.json"),
+        repeat=True,
+    )
+    mock_aioclient.post(TEST_URL, status=403, body="<html>Just a moment...</html>")
+    mock_aioclient.post(TEST_URL, status=200, body=load_fixture("location.json"))
+
+    seen: list[tuple[dict[str, str], str]] = []
+    manager = py_gasbuddy.GasBuddy(solver_url=SOLVER_URL, cache_file=cache_file)
+    original = manager._handle_response
+
+    async def spy(response):
+        try:
+            return await original(response)
+        finally:
+            seen.append((dict(manager._solver_cookies), manager._solver_user_agent))
+
+    manager._handle_response = spy
+    with patch("backoff._async.asyncio.sleep", new=AsyncMock()):
+        data = await manager.location_search(zipcode=12345)
+
+    assert data["results"][0]["station_id"] == "187725"
+    assert seen[0] == ({}, "")
+    assert seen[1][0] and seen[1][1]
+    assert len(mock_aioclient.requests[("POST", URL(SOLVER_URL))]) == 2
+    await manager.clear_cache()
+
+
+async def test_no_solver_sends_no_clearance(mock_aioclient, tmp_path):
+    """Without a solver the POST keeps the default User-Agent and no Cookie."""
+    mock_aioclient.get(GB_URL, status=200, body=load_fixture("index.html"))
+    mock_aioclient.post(TEST_URL, status=200, body=load_fixture("location.json"))
+    manager = py_gasbuddy.GasBuddy(cache_file=str(tmp_path / "test_cache"))
+    await manager.location_search(zipcode=12345)
+
+    headers = mock_aioclient.requests[("POST", URL(TEST_URL))][0].kwargs["headers"]
+    assert "Cookie" not in headers
+    assert headers["User-Agent"] == py_gasbuddy.consts.DEFAULT_HEADERS["User-Agent"]
     await manager.clear_cache()
 
 

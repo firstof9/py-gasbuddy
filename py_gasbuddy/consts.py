@@ -20,6 +20,9 @@ DEFAULT_HEADERS = {
 }
 
 TOKEN = "token"
+# Cache keys for the Cloudflare clearance a solver hands back with the token.
+SOLVER_COOKIES = "cookies"
+SOLVER_USER_AGENT = "user_agent"
 
 # Fuel product keys returned by the API in the `fuels` list and as PriceNode keys.
 FUEL_PRODUCTS: dict[str, str] = {
