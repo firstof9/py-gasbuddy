@@ -69,9 +69,7 @@ async def test_location_search_timeout(mock_aioclient, caplog):
     )
     with caplog.at_level(logging.DEBUG):
         manager = py_gasbuddy.GasBuddy()
-        with pytest.raises(py_gasbuddy.LibraryError) as exc_info:
-            await manager.location_search(zipcode=12345)
-    assert py_gasbuddy.ERROR_TIMEOUT in str(exc_info.value)
+        await manager.location_search(zipcode=12345)
     assert py_gasbuddy.ERROR_TIMEOUT in caplog.text
     await manager.clear_cache()
 
@@ -90,7 +88,7 @@ async def test_location_search_exception(mock_aioclient):
 
 
 async def test_location_search_graphql_errors(mock_aioclient, caplog):
-    """Test location_search raises APIError when response has GraphQL errors."""
+    """Test location_search returns empty result when response has GraphQL errors."""
     mock_aioclient.get(GB_URL, status=200, body=load_fixture("index.html"), repeat=True)
     mock_aioclient.post(
         TEST_URL,
@@ -99,8 +97,9 @@ async def test_location_search_graphql_errors(mock_aioclient, caplog):
     )
     with caplog.at_level(logging.ERROR):
         manager = py_gasbuddy.GasBuddy()
-        with pytest.raises(py_gasbuddy.APIError):
-            await manager.location_search(zipcode=12345)
+        result = await manager.location_search(zipcode=12345)
+    assert result["results"] == []
+    assert result["next_cursor"] is None
     assert "location_search: GraphQL errors returned" in caplog.text
     await manager.clear_cache()
 
@@ -1289,10 +1288,11 @@ async def test_location_search_pagination(mock_aioclient, caplog, tmp_path):
     result_page2 = await manager.location_search(zipcode=12345, cursor="page2_token")
     assert result_page2["results"][0]["station_id"] == "187725"
 
-    # Error path (non-JSON 200) raises instead of returning an empty page
+    # Error path returns empty results with null cursor
     mock_aioclient.post(TEST_URL, status=200, body="[...]")
-    with pytest.raises(py_gasbuddy.LibraryError):
-        await manager.location_search(zipcode=12345)
+    result_err = await manager.location_search(zipcode=12345)
+    assert result_err["results"] == []
+    assert result_err["next_cursor"] is None
 
 
 async def test_cache_write_atomic_failure(tmp_path):

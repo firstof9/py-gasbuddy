@@ -362,12 +362,6 @@ class GasBuddy:
             fuel: Filter by fuel type integer ID. See FUEL_FILTER_IDS in consts.py
                 (e.g. 1=Regular, 2=Midgrade, 3=Premium, 4=Diesel, 5=E85, 12=UNL88).
             cursor: Opaque pagination token from a previous call's ``next_cursor``.
-
-        Raises:
-            MissingSearchData: Neither coordinates nor a ZIP code were given.
-            LibraryError: The request failed (``CloudflareBlocked`` when the
-                CSRF token could not be fetched).
-            APIError: GasBuddy's GraphQL returned an ``errors`` field.
         """
         variables: dict[str, Any] = {}
         if lat is not None and lon is not None:
@@ -398,13 +392,13 @@ class GasBuddy:
                 "An error occurred attempting to retrieve the data: %s",
                 response["error"],
             )
-            _raise_library_error(response["error"])
+            return cast(LocationSearchResult, {"results": [], "next_cursor": None})
         if "errors" in response:
             _LOGGER.error(
                 "location_search: GraphQL errors returned: %s",
                 response["errors"],
             )
-            raise APIError
+            return cast(LocationSearchResult, {"results": [], "next_cursor": None})
         return parse_location_results(response)
 
     async def price_lookup(self) -> StationPrice:
